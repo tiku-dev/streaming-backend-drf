@@ -1,0 +1,109 @@
+from django.db import models
+
+
+class PlaylistSource(models.Model):
+    """An upstream M3U playlist source managed by the backend."""
+
+    name = models.CharField(max_length=120)
+    slug = models.SlugField(max_length=120, unique=True)
+    url = models.URLField(max_length=500, unique=True)
+    default_category_name = models.CharField(max_length=80, blank=True, default='')
+    is_active = models.BooleanField(default=True, db_index=True)
+    last_synced_at = models.DateTimeField(null=True, blank=True)
+    last_sync_error = models.TextField(blank=True, default='')
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ['name']
+
+    def __str__(self) -> str:
+        return self.name
+
+
+class Category(models.Model):
+    """Channel genre or grouping category."""
+
+    name = models.CharField(max_length=100, unique=True)
+    slug = models.SlugField(max_length=100, unique=True)
+    display_order = models.PositiveIntegerField(default=0)
+
+    class Meta:
+        ordering = ['display_order', 'name']
+        verbose_name_plural = 'categories'
+
+    def __str__(self) -> str:
+        return self.name
+
+
+class Channel(models.Model):
+    """A live broadcast channel and its stream metadata."""
+
+    name = models.CharField(max_length=255, db_index=True)
+    tvg_id = models.CharField(max_length=255, blank=True, default='')
+    stream_url = models.URLField(max_length=1000, unique=True)
+    logo_url = models.URLField(max_length=1000, blank=True, default='')
+    category = models.ForeignKey(
+        Category,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='channels',
+    )
+    source = models.ForeignKey(
+        PlaylistSource,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='channels',
+    )
+    country = models.CharField(max_length=16, blank=True, default='', db_index=True)
+    language = models.CharField(max_length=64, blank=True, default='', db_index=True)
+    http_headers = models.JSONField(default=dict, blank=True)
+    is_online = models.BooleanField(default=True, db_index=True)
+    last_checked = models.DateTimeField(null=True, blank=True)
+    last_status_code = models.PositiveSmallIntegerField(null=True, blank=True)
+    report_count = models.PositiveIntegerField(default=0)
+    last_reported_at = models.DateTimeField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ['name', 'id']
+
+    def __str__(self) -> str:
+        return self.name
+
+
+class StreamReport(models.Model):
+    """User-submitted broken stream report."""
+
+    REASON_OFFLINE = 'offline'
+    REASON_BUFFERING = 'buffering'
+    REASON_WRONG_CHANNEL = 'wrong_channel'
+    REASON_OTHER = 'other'
+
+    REASON_CHOICES = [
+        (REASON_OFFLINE, 'Stream Offline'),
+        (REASON_BUFFERING, 'Infinite Buffering'),
+        (REASON_WRONG_CHANNEL, 'Wrong Channel'),
+        (REASON_OTHER, 'Other'),
+    ]
+
+    channel = models.ForeignKey(
+        Channel,
+        on_delete=models.CASCADE,
+        related_name='reports',
+    )
+    reason = models.CharField(
+        max_length=32,
+        choices=REASON_CHOICES,
+        default=REASON_OFFLINE,
+    )
+    details = models.CharField(max_length=255, blank=True, default='')
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ['-created_at']
+
+    def __str__(self) -> str:
+        return f'{self.channel.name} ({self.reason})'

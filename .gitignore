@@ -1,2 +1,9 @@
 # Created by venv; see https://docs.python.org/3/library/venv.html
-venv
+venv/
+.env
+db.sqlite3
+__pycache__/
+*.py[cod]
+staticfiles/*
+!staticfiles/.gitkeep
+.pytest_cache/
