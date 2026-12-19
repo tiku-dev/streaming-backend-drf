@@ -34,7 +34,7 @@ class M3UParserTests(TestCase):
             '#EXTINF:-1 group-title="Sports",Invalid Scheme\n'
             'rtmp://stream.example.com/live\n'
             '\n'
-            '#EXTINF:-1 tvg-logo="not-a-url" group-title="",Fallback Channel\n'
+            '#EXTINF:-1 tvg-id="PlusMaisUm.br@HD" tvg-logo="not-a-url" group-title="",Fallback Channel\n'
             'http://stream.example.com/live.m3u8\n'
         )
 
@@ -56,6 +56,7 @@ class M3UParserTests(TestCase):
         second = parsed[1]
         self.assertEqual(second.name, 'Fallback Channel')
         self.assertEqual(second.category_name, 'Sports')
+        self.assertEqual(second.country, 'BR')
         self.assertEqual(second.logo_url, '')
 
 

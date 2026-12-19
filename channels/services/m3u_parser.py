@@ -3,6 +3,7 @@ import re
 from urllib.parse import urlparse
 
 _ATTR_PATTERN = re.compile(r'([a-zA-Z0-9_-]+)\s*=\s*"([^"]*)"')
+_TVG_ID_COUNTRY_PATTERN = re.compile(r'\.([a-zA-Z]{2})(?:@|$)')
 
 
 @dataclass(frozen=True)
@@ -43,6 +44,16 @@ def _normalize_primary_token(raw_value: str, *, sep: str = ';') -> str:
         return ''
     first = raw_value.split(sep)[0].strip()
     return first
+
+
+def _infer_country(raw_country: str, tvg_id: str) -> str:
+    explicit = _normalize_primary_token(raw_country).upper()[:16]
+    if explicit:
+        return explicit
+    match = _TVG_ID_COUNTRY_PATTERN.search(tvg_id)
+    if match:
+        return match.group(1).upper()
+    return ''
 
 
 def parse_m3u(content: str, fallback_category: str = 'General') -> list[ParsedChannel]:
@@ -110,8 +121,9 @@ def parse_m3u(content: str, fallback_category: str = 'General') -> list[ParsedCh
             or fallback_category.strip()
             or 'General'
         )
+        tvg_id = attrs.get('tvg-id', '').strip()[:255]
         raw_country = attrs.get('tvg-country', '')
-        country = _normalize_primary_token(raw_country).upper()[:16]
+        country = _infer_country(raw_country, tvg_id)
         language = _normalize_primary_token(attrs.get('tvg-language', ''))[:64]
 
         logo_url = attrs.get('tvg-logo', '').strip()
@@ -125,7 +137,7 @@ def parse_m3u(content: str, fallback_category: str = 'General') -> list[ParsedCh
             ParsedChannel(
                 name=resolved_name,
                 stream_url=stream_url[:1000],
-                tvg_id=attrs.get('tvg-id', '').strip()[:255],
+                tvg_id=tvg_id,
                 logo_url=logo_url[:1000],
                 category_name=category_name[:100],
                 country=country,
