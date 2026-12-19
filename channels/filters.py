@@ -1,6 +1,6 @@
 import django_filters
 
-from .models import Channel
+from .models import Channel, SportEvent
 
 
 class ChannelFilter(django_filters.FilterSet):
@@ -30,3 +30,15 @@ class ChannelFilter(django_filters.FilterSet):
         if not parsed_ids:
             return queryset.none()
         return queryset.filter(id__in=parsed_ids)
+
+
+class SportEventFilter(django_filters.FilterSet):
+    """Query parameter filters for live and upcoming sports events."""
+
+    sport = django_filters.CharFilter(field_name='sport', lookup_expr='iexact')
+    league = django_filters.CharFilter(field_name='league', lookup_expr='iexact')
+
+    class Meta:
+        model = SportEvent
+        fields = ['sport', 'league']
+

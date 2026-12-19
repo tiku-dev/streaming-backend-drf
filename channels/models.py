@@ -107,3 +107,54 @@ class StreamReport(models.Model):
 
     def __str__(self) -> str:
         return f'{self.channel.name} ({self.reason})'
+
+
+class SportEvent(models.Model):
+    """A live or upcoming sports fixture linked to playable broadcast channels."""
+
+    STATUS_LIVE = 'live'
+    STATUS_UPCOMING = 'upcoming'
+    STATUS_FINISHED = 'finished'
+
+    STATUS_CHOICES = [
+        (STATUS_LIVE, 'Live'),
+        (STATUS_UPCOMING, 'Upcoming'),
+        (STATUS_FINISHED, 'Finished'),
+    ]
+
+    external_id = models.CharField(
+        max_length=120, unique=True, null=True, blank=True
+    )
+    title = models.CharField(max_length=255, db_index=True)
+    sport = models.CharField(max_length=64, db_index=True)
+    league = models.CharField(max_length=100, db_index=True)
+    home_team = models.CharField(max_length=120, blank=True, default='')
+    away_team = models.CharField(max_length=120, blank=True, default='')
+    home_logo = models.URLField(max_length=1000, blank=True, default='')
+    away_logo = models.URLField(max_length=1000, blank=True, default='')
+    home_score = models.CharField(max_length=16, blank=True, default='')
+    away_score = models.CharField(max_length=16, blank=True, default='')
+    status = models.CharField(
+        max_length=16,
+        choices=STATUS_CHOICES,
+        default=STATUS_UPCOMING,
+        db_index=True,
+    )
+    status_detail = models.CharField(max_length=120, blank=True, default='')
+    start_time = models.DateTimeField(db_index=True)
+    broadcast_names = models.JSONField(default=list, blank=True)
+    channels = models.ManyToManyField(
+        Channel,
+        blank=True,
+        related_name='sport_events',
+    )
+    is_featured = models.BooleanField(default=False)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ['start_time', 'id']
+
+    def __str__(self) -> str:
+        return f'{self.title} ({self.league})'
+

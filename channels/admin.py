@@ -1,6 +1,6 @@
 from django.contrib import admin
 
-from .models import Category, Channel, PlaylistSource, StreamReport
+from .models import Category, Channel, PlaylistSource, SportEvent, StreamReport
 
 
 @admin.register(PlaylistSource)
@@ -46,3 +46,12 @@ class StreamReportAdmin(admin.ModelAdmin):
     list_display = ('channel', 'reason', 'details', 'created_at')
     list_filter = ('reason', 'created_at')
     search_fields = ('channel__name', 'details')
+
+
+@admin.register(SportEvent)
+class SportEventAdmin(admin.ModelAdmin):
+    list_display = ('title', 'sport', 'league', 'status', 'start_time')
+    list_filter = ('status', 'sport', 'league')
+    search_fields = ('title', 'home_team', 'away_team', 'league')
+    filter_horizontal = ('channels',)
+

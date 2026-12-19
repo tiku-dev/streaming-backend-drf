@@ -1,6 +1,6 @@
 from django.conf import settings
 from django.db import transaction
-from django.db.models import Count, F, Q
+from django.db.models import Case, Count, F, IntegerField, Prefetch, Q, Value, When
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
 from rest_framework import generics, status
@@ -8,11 +8,13 @@ from rest_framework.response import Response
 from rest_framework.throttling import ScopedRateThrottle
 from rest_framework.views import APIView
 
-from .filters import ChannelFilter
-from .models import Category, Channel, StreamReport
+from .filters import ChannelFilter, SportEventFilter
+from .models import Category, Channel, SportEvent, StreamReport
 from .serializers import (
     CategorySerializer,
     ChannelSerializer,
+    SportEventDetailSerializer,
+    SportEventListSerializer,
     StreamReportInputSerializer,
 )
 
@@ -139,3 +141,95 @@ class ReportChannelView(APIView):
             },
             status=status.HTTP_200_OK,
         )
+
+
+def _online_sports_fallback_pool() -> list[Channel]:
+    return list(
+        Channel.objects.filter(category__slug='sports', is_online=True)
+        .select_related('category')
+        .order_by('name', 'id')[:10]
+    )
+
+
+class SportFiltersView(APIView):
+    """List distinct sports and leagues available across active fixtures."""
+
+    def get(self, request):
+        active_qs = SportEvent.objects.exclude(status=SportEvent.STATUS_FINISHED)
+        sports = list(
+            active_qs.exclude(sport='')
+            .values_list('sport', flat=True)
+            .distinct()
+            .order_by('sport')
+        )
+        leagues = list(
+            active_qs.exclude(league='')
+            .values_list('league', flat=True)
+            .distinct()
+            .order_by('league')
+        )
+        return Response({'sports': sports, 'leagues': leagues})
+
+
+class SportEventListView(generics.ListAPIView):
+    """Paginated list of live and upcoming sports matches ordered live-first."""
+
+    serializer_class = SportEventListSerializer
+    filterset_class = SportEventFilter
+    search_fields = ['title', 'home_team', 'away_team', 'league', 'sport']
+
+    def get_serializer_context(self):
+        context = super().get_serializer_context()
+        context['fallback_sports_channels'] = _online_sports_fallback_pool()
+        return context
+
+    def get_queryset(self):
+        queryset = SportEvent.objects.prefetch_related(
+            Prefetch(
+                'channels',
+                queryset=Channel.objects.filter(is_online=True).select_related(
+                    'category'
+                ),
+            )
+        ).annotate(
+            status_rank=Case(
+                When(status=SportEvent.STATUS_LIVE, then=Value(0)),
+                When(status=SportEvent.STATUS_UPCOMING, then=Value(1)),
+                default=Value(2),
+                output_field=IntegerField(),
+            )
+        )
+
+        status_param = self.request.query_params.get('status', '').strip().lower()
+        if status_param in {
+            SportEvent.STATUS_LIVE,
+            SportEvent.STATUS_UPCOMING,
+            SportEvent.STATUS_FINISHED,
+        }:
+            queryset = queryset.filter(status=status_param)
+        elif status_param != 'all':
+            queryset = queryset.exclude(status=SportEvent.STATUS_FINISHED)
+
+        return queryset.order_by('status_rank', 'start_time', 'id')
+
+
+class SportEventDetailView(generics.RetrieveAPIView):
+    """Retrieve a single sports event with all selectable online channels."""
+
+    serializer_class = SportEventDetailSerializer
+
+    def get_serializer_context(self):
+        context = super().get_serializer_context()
+        context['fallback_sports_channels'] = _online_sports_fallback_pool()
+        return context
+
+    def get_queryset(self):
+        return SportEvent.objects.prefetch_related(
+            Prefetch(
+                'channels',
+                queryset=Channel.objects.filter(is_online=True).select_related(
+                    'category'
+                ),
+            )
+        )
+

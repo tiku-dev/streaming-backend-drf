@@ -1,17 +1,23 @@
 import asyncio
+from datetime import timedelta
 from unittest.mock import patch
 
 from django.core.cache import cache
 from django.core.management import call_command
 from django.test import TestCase, override_settings
 from django.urls import reverse
+from django.utils import timezone
 import httpx
 from rest_framework import status
 from rest_framework.test import APITestCase
 
-from channels.models import Category, Channel, PlaylistSource, StreamReport
+from channels.models import Category, Channel, PlaylistSource, SportEvent, StreamReport
 from channels.services.health_checker import check_single_stream, check_streams_batch
 from channels.services.m3u_parser import parse_m3u
+from channels.services.sports_sync_service import (
+    match_channels_for_event,
+    parse_espn_scoreboard,
+)
 from channels.services.sync_service import recheck_existing_channels, upsert_parsed_channels
 
 
@@ -299,3 +305,227 @@ class ChannelApiTests(APITestCase):
         self.assertEqual(second.status_code, status.HTTP_200_OK)
         self.assertFalse(second.data['is_online'])
         self.assertEqual(second.data['report_count'], 2)
+
+
+class EspnParserAndSportsApiTests(APITestCase):
+    def setUp(self):
+        self.sports_cat = Category.objects.create(
+            name='Sports', slug='sports', display_order=1
+        )
+        self.ch_espn = Channel.objects.create(
+            name='ESPN Deportes HD',
+            stream_url='https://example.com/espn-deportes.m3u8',
+            category=self.sports_cat,
+            country='US',
+            is_online=True,
+        )
+        self.ch_rmtv = Channel.objects.create(
+            name='Real Madrid TV',
+            stream_url='https://example.com/rmtv.m3u8',
+            category=self.sports_cat,
+            country='ES',
+            is_online=True,
+        )
+        self.ch_other_sport = Channel.objects.create(
+            name='Global Sports Network',
+            stream_url='https://example.com/global-sport.m3u8',
+            category=self.sports_cat,
+            country='GB',
+            is_online=True,
+        )
+        self.ch_offline_sport = Channel.objects.create(
+            name='Offline Sports Feed',
+            stream_url='https://example.com/offline-sport.m3u8',
+            category=self.sports_cat,
+            is_online=False,
+        )
+
+    def test_parses_espn_scoreboard_and_matches_channels(self):
+        payload = {
+            'events': [
+                {
+                    'id': '999001',
+                    'name': 'Real Madrid vs Barcelona',
+                    'date': '2026-12-19T19:00Z',
+                    'competitions': [
+                        {
+                            'date': '2026-12-19T19:00Z',
+                            'competitors': [
+                                {
+                                    'homeAway': 'home',
+                                    'score': '2',
+                                    'team': {
+                                        'displayName': 'Real Madrid',
+                                        'logo': 'https://img.example.com/rm.png',
+                                    },
+                                },
+                                {
+                                    'homeAway': 'away',
+                                    'score': '1',
+                                    'team': {
+                                        'displayName': 'Barcelona',
+                                        'logo': 'https://img.example.com/fcb.png',
+                                    },
+                                },
+                            ],
+                            'status': {
+                                'type': {
+                                    'state': 'in',
+                                    'shortDetail': "72'",
+                                }
+                            },
+                            'broadcasts': [{'names': ['ESPN Deportes', 'ESPN']}],
+                            'geoBroadcasts': [{'media': {'shortName': 'ESPN+'}}],
+                        }
+                    ],
+                },
+                {
+                    'id': '999002',
+                    'name': 'Celtics at Lakers',
+                    'date': '2026-12-20T01:00Z',
+                    'competitions': [
+                        {
+                            'competitors': [
+                                {
+                                    'homeAway': 'home',
+                                    'score': '0',
+                                    'team': {'displayName': 'Los Angeles Lakers'},
+                                },
+                                {
+                                    'homeAway': 'away',
+                                    'score': '0',
+                                    'team': {'displayName': 'Boston Celtics'},
+                                },
+                            ],
+                            'status': {
+                                'type': {
+                                    'state': 'pre',
+                                    'shortDetail': '8:00 PM EST',
+                                }
+                            },
+                            'broadcasts': [{'names': ['TNT']}],
+                        }
+                    ],
+                },
+            ]
+        }
+
+        parsed = parse_espn_scoreboard(
+            payload,
+            sport='Soccer',
+            league='La Liga',
+            league_code='esp.1',
+        )
+        self.assertEqual(len(parsed), 2)
+
+        clasico = parsed[0]
+        self.assertEqual(clasico.title, 'Real Madrid vs Barcelona')
+        self.assertEqual(clasico.status, SportEvent.STATUS_LIVE)
+        self.assertEqual(clasico.home_score, '2')
+        self.assertEqual(clasico.away_score, '1')
+        self.assertEqual(
+            clasico.broadcast_names, ['ESPN Deportes', 'ESPN', 'ESPN+']
+        )
+
+        # Upcoming fixtures clear pre-game 0 scores
+        upcoming = parsed[1]
+        self.assertEqual(upcoming.status, SportEvent.STATUS_UPCOMING)
+        self.assertEqual(upcoming.home_score, '')
+
+        matched = match_channels_for_event(
+            clasico, [self.ch_espn, self.ch_rmtv, self.ch_other_sport]
+        )
+        self.assertEqual(
+            {ch.id for ch in matched},
+            {self.ch_espn.id, self.ch_rmtv.id},
+        )
+
+    def test_sports_endpoints_listing_filtering_detail_and_fallback(self):
+        now = timezone.now()
+        upcoming_ev = SportEvent.objects.create(
+            external_id='test:upcoming',
+            title='Arsenal vs Liverpool',
+            sport='Soccer',
+            league='Premier League',
+            home_team='Arsenal',
+            away_team='Liverpool',
+            status=SportEvent.STATUS_UPCOMING,
+            status_detail='Tomorrow',
+            start_time=now + timedelta(hours=5),
+            broadcast_names=['NBC'],
+        )
+        live_ev = SportEvent.objects.create(
+            external_id='test:live',
+            title='Real Madrid vs Barcelona',
+            sport='Soccer',
+            league='La Liga',
+            home_team='Real Madrid',
+            away_team='Barcelona',
+            home_score='3',
+            away_score='2',
+            status=SportEvent.STATUS_LIVE,
+            status_detail="82'",
+            start_time=now - timedelta(minutes=85),
+            broadcast_names=['ESPN'],
+        )
+        live_ev.channels.add(self.ch_rmtv, self.ch_offline_sport)
+
+        SportEvent.objects.create(
+            external_id='test:finished',
+            title='Old Match',
+            sport='Basketball',
+            league='NBA',
+            status=SportEvent.STATUS_FINISHED,
+            start_time=now - timedelta(days=1),
+        )
+
+        # Default list excludes finished and orders live before upcoming
+        list_resp = self.client.get(reverse('sport-event-list'))
+        self.assertEqual(list_resp.status_code, status.HTTP_200_OK)
+        self.assertEqual(list_resp.data['count'], 2)
+        self.assertEqual(
+            [item['id'] for item in list_resp.data['results']],
+            [live_ev.id, upcoming_ev.id],
+        )
+
+        # Search and status filtering
+        search_resp = self.client.get(
+            reverse('sport-event-list'),
+            {'status': 'live', 'search': 'Real Madrid'},
+        )
+        self.assertEqual(search_resp.data['count'], 1)
+        self.assertEqual(search_resp.data['results'][0]['id'], live_ev.id)
+        self.assertEqual(search_resp.data['results'][0]['matched_channel_count'], 1)
+        self.assertEqual(search_resp.data['results'][0]['channel_count'], 3)
+
+        # Detail returns online linked channel first, excludes offline, supplements fallback
+        detail_resp = self.client.get(
+            reverse('sport-event-detail', kwargs={'pk': live_ev.id})
+        )
+        self.assertEqual(detail_resp.status_code, status.HTTP_200_OK)
+        channels = detail_resp.data['channels']
+        self.assertEqual(len(channels), 3)
+        self.assertEqual(channels[0]['id'], self.ch_rmtv.id)
+        self.assertEqual(channels[0]['match_source'], 'linked')
+        self.assertTrue(
+            all(ch['id'] != self.ch_offline_sport.id for ch in channels)
+        )
+        self.assertTrue(
+            any(ch['match_source'] == 'fallback' for ch in channels[1:])
+        )
+
+        # Filters endpoint returns active sports & leagues only
+        filters_resp = self.client.get(reverse('sport-filters'))
+        self.assertEqual(filters_resp.status_code, status.HTTP_200_OK)
+        self.assertEqual(filters_resp.data['sports'], ['Soccer'])
+        self.assertEqual(
+            filters_resp.data['leagues'], ['La Liga', 'Premier League']
+        )
+
+    def test_sync_sports_events_seed_sample_command(self):
+        call_command('sync_sports_events', '--seed-sample')
+        self.assertGreaterEqual(SportEvent.objects.count(), 4)
+        self.assertTrue(
+            SportEvent.objects.filter(title='Real Madrid vs Barcelona').exists()
+        )
+

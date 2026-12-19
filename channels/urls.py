@@ -7,6 +7,9 @@ from .views import (
     CountryListView,
     HealthCheckView,
     ReportChannelView,
+    SportEventDetailView,
+    SportEventListView,
+    SportFiltersView,
 )
 
 urlpatterns = [
@@ -19,5 +22,12 @@ urlpatterns = [
         'channels/<int:pk>/report/',
         ReportChannelView.as_view(),
         name='channel-report',
+    ),
+    path('sports/', SportEventListView.as_view(), name='sport-event-list'),
+    path('sports/filters/', SportFiltersView.as_view(), name='sport-filters'),
+    path(
+        'sports/<int:pk>/',
+        SportEventDetailView.as_view(),
+        name='sport-event-detail',
     ),
 ]
