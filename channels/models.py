@@ -158,3 +158,43 @@ class SportEvent(models.Model):
     def __str__(self) -> str:
         return f'{self.title} ({self.league})'
 
+
+class SportEventStream(models.Model):
+    """A playable stream feed explicitly associated with a single SportEvent."""
+
+    SOURCE_MANUAL = 'manual'
+    SOURCE_M3U_MATCH = 'm3u_match'
+    SOURCE_EXTERNAL_API = 'external_api'
+
+    event = models.ForeignKey(
+        SportEvent,
+        on_delete=models.CASCADE,
+        related_name='event_streams',
+    )
+    name = models.CharField(max_length=160)
+    stream_url = models.URLField(max_length=1000)
+    http_headers = models.JSONField(default=dict, blank=True)
+    language = models.CharField(max_length=64, blank=True, default='')
+    quality = models.CharField(max_length=32, blank=True, default='')
+    source_tag = models.CharField(
+        max_length=64,
+        blank=True,
+        default=SOURCE_MANUAL,
+    )
+    is_active = models.BooleanField(default=True, db_index=True)
+    display_order = models.PositiveIntegerField(default=0)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ['display_order', 'name', 'id']
+        constraints = [
+            models.UniqueConstraint(
+                fields=['event', 'stream_url'],
+                name='unique_event_stream_url',
+            ),
+        ]
+
+    def __str__(self) -> str:
+        return f'{self.event.title}: {self.name}'
+

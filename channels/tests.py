@@ -11,12 +11,24 @@ import httpx
 from rest_framework import status
 from rest_framework.test import APITestCase
 
-from channels.models import Category, Channel, PlaylistSource, SportEvent, StreamReport
+from channels.models import (
+    Category,
+    Channel,
+    PlaylistSource,
+    SportEvent,
+    SportEventStream,
+    StreamReport,
+)
 from channels.services.health_checker import check_single_stream, check_streams_batch
 from channels.services.m3u_parser import parse_m3u
 from channels.services.sports_sync_service import (
+    ParsedSportEvent,
+    deduplicate_parsed_events,
+    ingest_event_m3u_streams,
     match_channels_for_event,
     parse_espn_scoreboard,
+    parse_thesportsdb_events,
+    sync_event_streams_from_payload,
 )
 from channels.services.sync_service import recheck_existing_channels, upsert_parsed_channels
 
@@ -307,8 +319,10 @@ class ChannelApiTests(APITestCase):
         self.assertEqual(second.data['report_count'], 2)
 
 
+@override_settings(SPORTS_AUTO_SYNC=False)
 class EspnParserAndSportsApiTests(APITestCase):
     def setUp(self):
+        cache.clear()
         self.sports_cat = Category.objects.create(
             name='Sports', slug='sports', display_order=1
         )
@@ -339,6 +353,9 @@ class EspnParserAndSportsApiTests(APITestCase):
             category=self.sports_cat,
             is_online=False,
         )
+
+    def tearDown(self):
+        cache.clear()
 
     def test_parses_espn_scoreboard_and_matches_channels(self):
         payload = {
@@ -432,15 +449,21 @@ class EspnParserAndSportsApiTests(APITestCase):
         self.assertEqual(upcoming.status, SportEvent.STATUS_UPCOMING)
         self.assertEqual(upcoming.home_score, '')
 
+        ch_match_feed = Channel.objects.create(
+            name='Real Madrid vs Barcelona Feed HD',
+            stream_url='https://example.com/el-clasico-feed.m3u8',
+            category=self.sports_cat,
+            is_online=True,
+        )
         matched = match_channels_for_event(
-            clasico, [self.ch_espn, self.ch_rmtv, self.ch_other_sport]
+            clasico, [self.ch_espn, self.ch_rmtv, self.ch_other_sport, ch_match_feed]
         )
         self.assertEqual(
             {ch.id for ch in matched},
-            {self.ch_espn.id, self.ch_rmtv.id},
+            {self.ch_espn.id, ch_match_feed.id},
         )
 
-    def test_sports_endpoints_listing_filtering_detail_and_fallback(self):
+    def test_sports_endpoints_listing_filtering_detail_and_strict_live_gating(self):
         now = timezone.now()
         upcoming_ev = SportEvent.objects.create(
             external_id='test:upcoming',
@@ -450,10 +473,18 @@ class EspnParserAndSportsApiTests(APITestCase):
             home_team='Arsenal',
             away_team='Liverpool',
             status=SportEvent.STATUS_UPCOMING,
-            status_detail='Tomorrow',
+            status_detail='Later',
             start_time=now + timedelta(hours=5),
             broadcast_names=['NBC'],
         )
+        # Even if channels or streams exist in DB, upcoming events must expose 0 channels
+        upcoming_ev.channels.add(self.ch_espn)
+        SportEventStream.objects.create(
+            event=upcoming_ev,
+            name='Upcoming Pre-Linked Feed',
+            stream_url='https://example.com/upcoming-hidden.m3u8',
+        )
+
         live_ev = SportEvent.objects.create(
             external_id='test:live',
             title='Real Madrid vs Barcelona',
@@ -468,7 +499,15 @@ class EspnParserAndSportsApiTests(APITestCase):
             start_time=now - timedelta(minutes=85),
             broadcast_names=['ESPN'],
         )
-        live_ev.channels.add(self.ch_rmtv, self.ch_offline_sport)
+        live_ev.channels.add(self.ch_espn, self.ch_offline_sport)
+        live_stream = SportEventStream.objects.create(
+            event=live_ev,
+            name='La Liga English Feed 1080p',
+            stream_url='https://example.com/clasico-live.m3u8',
+            quality='1080p',
+            language='English',
+            source_tag=SportEventStream.SOURCE_EXTERNAL_API,
+        )
 
         SportEvent.objects.create(
             external_id='test:finished',
@@ -487,31 +526,47 @@ class EspnParserAndSportsApiTests(APITestCase):
             [item['id'] for item in list_resp.data['results']],
             [live_ev.id, upcoming_ev.id],
         )
+        # Upcoming match must have zero streams before broadcast
+        self.assertEqual(list_resp.data['results'][1]['channel_count'], 0)
 
-        # Search and status filtering
+        # Upcoming detail strictly returns empty channels list
+        upcoming_detail = self.client.get(
+            reverse('sport-event-detail', kwargs={'pk': upcoming_ev.id})
+        )
+        self.assertEqual(upcoming_detail.status_code, status.HTTP_200_OK)
+        self.assertEqual(upcoming_detail.data['channels'], [])
+
+        # Search and status filtering for live match returns only its 2 verified streams (0 fallback)
         search_resp = self.client.get(
             reverse('sport-event-list'),
             {'status': 'live', 'search': 'Real Madrid'},
         )
         self.assertEqual(search_resp.data['count'], 1)
         self.assertEqual(search_resp.data['results'][0]['id'], live_ev.id)
-        self.assertEqual(search_resp.data['results'][0]['matched_channel_count'], 1)
-        self.assertEqual(search_resp.data['results'][0]['channel_count'], 3)
+        self.assertEqual(search_resp.data['results'][0]['matched_channel_count'], 2)
+        self.assertEqual(search_resp.data['results'][0]['channel_count'], 2)
 
-        # Detail returns online linked channel first, excludes offline, supplements fallback
+        # Detail returns match-specific SportEventStream + online linked Channel, excludes fallback/offline
         detail_resp = self.client.get(
             reverse('sport-event-detail', kwargs={'pk': live_ev.id})
         )
         self.assertEqual(detail_resp.status_code, status.HTTP_200_OK)
         channels = detail_resp.data['channels']
-        self.assertEqual(len(channels), 3)
-        self.assertEqual(channels[0]['id'], self.ch_rmtv.id)
-        self.assertEqual(channels[0]['match_source'], 'linked')
+        self.assertEqual(len(channels), 2)
+        self.assertEqual(channels[0]['id'], -live_stream.id)
+        self.assertEqual(channels[0]['match_source'], 'event_stream')
+        self.assertFalse(channels[0]['can_favorite'])
+        self.assertFalse(channels[0]['can_report'])
+        self.assertEqual(channels[0]['quality'], '1080p')
+        self.assertEqual(channels[1]['id'], self.ch_espn.id)
+        self.assertEqual(channels[1]['match_source'], 'linked')
+        self.assertTrue(channels[1]['can_favorite'])
+        self.assertTrue(channels[1]['can_report'])
         self.assertTrue(
-            all(ch['id'] != self.ch_offline_sport.id for ch in channels)
-        )
-        self.assertTrue(
-            any(ch['match_source'] == 'fallback' for ch in channels[1:])
+            all(
+                ch['id'] not in {self.ch_offline_sport.id, self.ch_other_sport.id}
+                for ch in channels
+            )
         )
 
         # Filters endpoint returns active sports & leagues only
@@ -522,10 +577,322 @@ class EspnParserAndSportsApiTests(APITestCase):
             filters_resp.data['leagues'], ['La Liga', 'Premier League']
         )
 
+    def test_strict_matcher_rejects_partial_team_words_and_news_channels(self):
+        ch_fake_news = Channel.objects.create(
+            name='4TV News (576p)',
+            stream_url='https://example.com/4tv-news.m3u8',
+            category=self.sports_cat,
+            is_online=True,
+        )
+        ch_bein_news = Channel.objects.create(
+            name='beIN Sports News (1080p)',
+            stream_url='https://example.com/bein-news.m3u8',
+            category=self.sports_cat,
+            is_online=True,
+        )
+        ch_bein_live = Channel.objects.create(
+            name='beIN Sports 1 HD',
+            stream_url='https://example.com/bein-1.m3u8',
+            category=self.sports_cat,
+            is_online=True,
+        )
+        ch_espn_plus = Channel.objects.create(
+            name='ESPN+ Live Stream',
+            stream_url='https://example.com/espn-plus.m3u8',
+            category=self.sports_cat,
+            is_online=True,
+        )
+        nhl_ev = ParsedSportEvent(
+            external_id='espn:nhl:901',
+            title='Vegas Golden Knights vs New York Islanders',
+            sport='Hockey',
+            league='NHL',
+            home_team='Vegas Golden Knights',
+            away_team='New York Islanders',
+            status=SportEvent.STATUS_LIVE,
+            broadcast_names=['ESPN+', 'beIN SPORTS'],
+        )
+        matched = match_channels_for_event(
+            nhl_ev,
+            [ch_fake_news, ch_bein_news, ch_bein_live, ch_espn_plus],
+        )
+        self.assertEqual({c.id for c in matched}, {ch_bein_live.id, ch_espn_plus.id})
+
+    def test_external_stream_api_and_m3u_ingestion_attach_only_to_live_matches(self):
+        now = timezone.now()
+        live_ev = SportEvent.objects.create(
+            external_id='espn:eng.1:555',
+            title='Brentford vs Newcastle United',
+            sport='Soccer',
+            league='Premier League',
+            home_team='Brentford',
+            away_team='Newcastle United',
+            status=SportEvent.STATUS_LIVE,
+            start_time=now - timedelta(minutes=25),
+        )
+        upcoming_ev = SportEvent.objects.create(
+            external_id='espn:esp.1:556',
+            title='Sevilla vs Racing Santander',
+            sport='Soccer',
+            league='La Liga',
+            home_team='Sevilla',
+            away_team='Racing Santander',
+            status=SportEvent.STATUS_UPCOMING,
+            start_time=now + timedelta(hours=3),
+        )
+
+        payload = {
+            'matches': [
+                {
+                    'home_team': 'Brentford',
+                    'away_team': 'Newcastle United',
+                    'streams': [
+                        {
+                            'name': 'Main Broadcast HD',
+                            'stream_url': 'https://cdn.example.com/brentford-1.m3u8',
+                            'quality': '1080p',
+                            'language': 'English',
+                        }
+                    ],
+                },
+                {
+                    'home_team': 'Sevilla',
+                    'away_team': 'Racing Santander',
+                    'streams': [
+                        {
+                            'name': 'Should Not Attach Upcoming',
+                            'stream_url': 'https://cdn.example.com/sevilla.m3u8',
+                        }
+                    ],
+                },
+            ]
+        }
+        attached_api = sync_event_streams_from_payload(payload)
+        self.assertEqual(attached_api, 1)
+        self.assertEqual(live_ev.event_streams.count(), 1)
+        self.assertEqual(upcoming_ev.event_streams.count(), 0)
+
+        m3u_text = (
+            '#EXTM3U\n'
+            '#EXTINF:-1 tvg-language="English",Brentford vs Newcastle United Stream 2\n'
+            'https://cdn.example.com/brentford-2.m3u8\n'
+            '#EXTINF:-1,Unrelated Channel\n'
+            'https://cdn.example.com/other.m3u8\n'
+        )
+        mock_resp = httpx.Response(200, text=m3u_text, request=httpx.Request('GET', 'https://example.com/events.m3u'))
+        with patch('channels.services.sports_sync_service.httpx.Client.get', return_value=mock_resp):
+            attached_m3u = ingest_event_m3u_streams('https://example.com/events.m3u')
+        self.assertEqual(attached_m3u, 1)
+        self.assertEqual(live_ev.event_streams.count(), 2)
+
     def test_sync_sports_events_seed_sample_command(self):
         call_command('sync_sports_events', '--seed-sample')
         self.assertGreaterEqual(SportEvent.objects.count(), 4)
         self.assertTrue(
             SportEvent.objects.filter(title='Real Madrid vs Barcelona').exists()
         )
+
+    def test_24h_window_filtering_excludes_distant_future_matches(self):
+        now = timezone.now()
+        soon_ev = SportEvent.objects.create(
+            external_id='espn:eng.1:1',
+            title='Arsenal vs Chelsea',
+            sport='Soccer',
+            league='Premier League',
+            status=SportEvent.STATUS_UPCOMING,
+            start_time=now + timedelta(hours=6),
+        )
+        distant_ev = SportEvent.objects.create(
+            external_id='espn:ger.1:2',
+            title='Bayern Munich vs Dortmund',
+            sport='Soccer',
+            league='Bundesliga',
+            status=SportEvent.STATUS_UPCOMING,
+            start_time=now + timedelta(hours=36),
+        )
+
+        resp_24h = self.client.get(reverse('sport-event-list'))
+        self.assertEqual(resp_24h.status_code, status.HTTP_200_OK)
+        self.assertEqual([item['id'] for item in resp_24h.data['results']], [soon_ev.id])
+
+        filters_24h = self.client.get(reverse('sport-filters'))
+        self.assertEqual(filters_24h.data['leagues'], ['Premier League'])
+        self.assertEqual(filters_24h.data['window_hours'], 24)
+
+        resp_48h = self.client.get(
+            reverse('sport-event-list'), {'window_hours': 48}
+        )
+        self.assertEqual(
+            {item['id'] for item in resp_48h.data['results']},
+            {soon_ev.id, distant_ev.id},
+        )
+
+    def test_thesportsdb_parsing_and_deduplication_with_espn(self):
+        now = timezone.now()
+        espn_item = ParsedSportEvent(
+            external_id='espn:eng.1:501',
+            title='Manchester United vs Arsenal',
+            sport='Soccer',
+            league='Premier League',
+            home_team='Manchester United',
+            away_team='Arsenal',
+            status=SportEvent.STATUS_UPCOMING,
+            start_time=now + timedelta(hours=4),
+        )
+        tsdb_payload = {
+            'events': [
+                {
+                    'idEvent': '7001',
+                    'strLeague': 'English Premier League',
+                    'strHomeTeam': 'Manchester United FC',
+                    'strAwayTeam': 'Arsenal FC',
+                    'strHomeTeamBadge': 'https://img.example.com/mu.png',
+                    'strAwayTeamBadge': 'https://img.example.com/ars.png',
+                    'strStatus': 'Not Started',
+                    'strTimestamp': (now + timedelta(hours=4, minutes=30)).isoformat(),
+                    'strTVStation': 'Sky Sports, USA Network',
+                },
+                {
+                    'idEvent': '7002',
+                    'strLeague': 'English Premier League',
+                    'strHomeTeam': 'Manchester City',
+                    'strAwayTeam': 'Arsenal',
+                    'strStatus': 'Not Started',
+                    'strTimestamp': (now + timedelta(hours=4)).isoformat(),
+                },
+                {
+                    'idEvent': '7003',
+                    'strLeague': 'Minor Amateur Cup',
+                    'strHomeTeam': 'Small Club A',
+                    'strAwayTeam': 'Small Club B',
+                    'strTimestamp': (now + timedelta(hours=2)).isoformat(),
+                },
+            ]
+        }
+
+        tsdb_parsed = parse_thesportsdb_events(tsdb_payload)
+        self.assertEqual(len(tsdb_parsed), 2)
+        self.assertEqual(tsdb_parsed[0].broadcast_names, ['Sky Sports', 'USA Network'])
+
+        merged = deduplicate_parsed_events([espn_item], tsdb_parsed)
+        self.assertEqual(
+            [ev.title for ev in merged],
+            ['Manchester United vs Arsenal', 'Manchester City vs Arsenal'],
+        )
+
+    def test_broadcast_alias_matching(self):
+        ch_sky = Channel.objects.create(
+            name='Sky Sports Arena HD',
+            stream_url='https://example.com/sky-arena.m3u8',
+            category=self.sports_cat,
+            is_online=True,
+        )
+        event = ParsedSportEvent(
+            external_id='espn:eng.1:88',
+            title='Chelsea vs Tottenham',
+            sport='Soccer',
+            league='Premier League',
+            home_team='Chelsea',
+            away_team='Tottenham',
+            broadcast_names=['Sky Sports Main Event', 'beIN SPORTS en Español'],
+        )
+        matched = match_channels_for_event(event, [ch_sky, self.ch_other_sport])
+        self.assertEqual([ch.id for ch in matched], [ch_sky.id])
+
+    def test_external_sync_purges_sample_rows_and_prunes_stale_events(self):
+        call_command('sync_sports_events', '--seed-sample')
+        now = timezone.now()
+        SportEvent.objects.create(
+            external_id='espn:nba:stale99',
+            title='Stale Game Next Week',
+            sport='Basketball',
+            league='NBA',
+            status=SportEvent.STATUS_UPCOMING,
+            start_time=now + timedelta(hours=72),
+        )
+
+        mocked_espn = [
+            ParsedSportEvent(
+                external_id='espn:uefa.champions:1001',
+                title='Liverpool vs Inter Milan',
+                sport='Soccer',
+                league='UEFA Champions League',
+                home_team='Liverpool',
+                away_team='Inter Milan',
+                status=SportEvent.STATUS_UPCOMING,
+                status_detail='8:00 PM',
+                start_time=now + timedelta(hours=5),
+                broadcast_names=['CBS', 'Paramount+'],
+            )
+        ]
+
+        async def fake_fetch_all(**kwargs):
+            return 1, 0, mocked_espn, []
+
+        with (
+            patch(
+                'channels.services.sports_sync_service._maybe_expand_sports_channels'
+            ),
+            patch(
+                'channels.services.sports_sync_service._fetch_all_external_async',
+                side_effect=fake_fetch_all,
+            ),
+        ):
+            sync_resp = self.client.post(reverse('sport-event-sync'))
+
+        self.assertEqual(sync_resp.status_code, status.HTTP_200_OK)
+        self.assertTrue(sync_resp.data['synced'])
+        self.assertEqual(sync_resp.data['purged_samples'], 4)
+        self.assertEqual(sync_resp.data['pruned_stale'], 1)
+        self.assertEqual(sync_resp.data['upcoming_count'], 1)
+        self.assertFalse(
+            SportEvent.objects.filter(external_id__startswith='sample:').exists()
+        )
+        self.assertTrue(
+            SportEvent.objects.filter(
+                external_id='espn:uefa.champions:1001'
+            ).exists()
+        )
+
+    @override_settings(SPORTS_AUTO_SYNC=True, SPORTS_SYNC_TTL_SECONDS=300)
+    def test_auto_sync_runs_once_per_ttl_when_enabled(self):
+        now = timezone.now()
+        mocked_espn = [
+            ParsedSportEvent(
+                external_id='espn:nba:2002',
+                title='Denver Nuggets vs Miami Heat',
+                sport='Basketball',
+                league='NBA',
+                home_team='Denver Nuggets',
+                away_team='Miami Heat',
+                status=SportEvent.STATUS_LIVE,
+                status_detail='Q3 04:12',
+                start_time=now - timedelta(hours=1),
+                broadcast_names=['ESPN'],
+            )
+        ]
+        call_count = 0
+
+        async def fake_fetch_all(**kwargs):
+            nonlocal call_count
+            call_count += 1
+            return 1, 0, mocked_espn, []
+
+        with (
+            patch(
+                'channels.services.sports_sync_service._maybe_expand_sports_channels'
+            ),
+            patch(
+                'channels.services.sports_sync_service._fetch_all_external_async',
+                side_effect=fake_fetch_all,
+            ),
+        ):
+            first = self.client.get(reverse('sport-event-list'))
+            second = self.client.get(reverse('sport-event-list'))
+
+        self.assertEqual(first.status_code, status.HTTP_200_OK)
+        self.assertEqual(second.status_code, status.HTTP_200_OK)
+        self.assertEqual(first.data['count'], 1)
+        self.assertEqual(call_count, 1)
+
 

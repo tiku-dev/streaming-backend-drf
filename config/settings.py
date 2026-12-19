@@ -186,10 +186,15 @@ REST_FRAMEWORK = {
     },
 }
 
-# Stream sync & reporting configuration
+# Stream & sports sync + reporting configuration
 STREAM_REPORT_THRESHOLD = int(os.environ.get('STREAM_REPORT_THRESHOLD', '1'))
 SYNC_CONCURRENCY = int(os.environ.get('SYNC_CONCURRENCY', '25'))
 SYNC_TIMEOUT_SECONDS = float(os.environ.get('SYNC_TIMEOUT_SECONDS', '4.0'))
+SPORTS_AUTO_SYNC = _env_bool('SPORTS_AUTO_SYNC', True)
+SPORTS_SYNC_TTL_SECONDS = int(os.environ.get('SPORTS_SYNC_TTL_SECONDS', '300'))
+EVENT_STREAM_API_URL = os.environ.get('EVENT_STREAM_API_URL', '').strip()
+EVENT_STREAM_API_KEY = os.environ.get('EVENT_STREAM_API_KEY', '').strip()
+EVENT_STREAM_API_TIMEOUT = float(os.environ.get('EVENT_STREAM_API_TIMEOUT', '6.0'))
 
 # Default primary key field type
 # https://docs.djangoproject.com/en/5.2/ref/settings/#default-auto-field

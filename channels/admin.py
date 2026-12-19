@@ -1,6 +1,13 @@
 from django.contrib import admin
 
-from .models import Category, Channel, PlaylistSource, SportEvent, StreamReport
+from .models import (
+    Category,
+    Channel,
+    PlaylistSource,
+    SportEvent,
+    SportEventStream,
+    StreamReport,
+)
 
 
 @admin.register(PlaylistSource)
@@ -48,10 +55,24 @@ class StreamReportAdmin(admin.ModelAdmin):
     search_fields = ('channel__name', 'details')
 
 
+class SportEventStreamInline(admin.TabularInline):
+    model = SportEventStream
+    extra = 1
+    fields = ('name', 'stream_url', 'quality', 'language', 'source_tag', 'is_active', 'display_order')
+
+
 @admin.register(SportEvent)
 class SportEventAdmin(admin.ModelAdmin):
     list_display = ('title', 'sport', 'league', 'status', 'start_time')
     list_filter = ('status', 'sport', 'league')
     search_fields = ('title', 'home_team', 'away_team', 'league')
     filter_horizontal = ('channels',)
+    inlines = [SportEventStreamInline]
+
+
+@admin.register(SportEventStream)
+class SportEventStreamAdmin(admin.ModelAdmin):
+    list_display = ('name', 'event', 'quality', 'source_tag', 'is_active', 'display_order')
+    list_filter = ('is_active', 'source_tag')
+    search_fields = ('name', 'event__title', 'stream_url')
 

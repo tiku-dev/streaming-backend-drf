@@ -91,23 +91,18 @@ class SportEventListSerializer(serializers.ModelSerializer):
     def _get_resolved(self, obj):
         cache_map = self.context.setdefault('_resolved_event_channels', {})
         if obj.id not in cache_map:
-            cache_map[obj.id] = resolve_event_channels(
-                obj,
-                fallback_sports_channels=self.context.get(
-                    'fallback_sports_channels'
-                ),
-            )
+            cache_map[obj.id] = resolve_event_channels(obj)
         return cache_map[obj.id]
 
     def get_channel_count(self, obj) -> int:
         return len(self._get_resolved(obj))
 
     def get_matched_channel_count(self, obj) -> int:
-        return sum(1 for _, src in self._get_resolved(obj) if src == 'linked')
+        return len(self._get_resolved(obj))
 
 
 class SportEventDetailSerializer(SportEventListSerializer):
-    """Detailed SportEvent payload including selectable online channels."""
+    """Detailed SportEvent payload returning verified match streams only when live."""
 
     channels = serializers.SerializerMethodField()
 
@@ -116,10 +111,32 @@ class SportEventDetailSerializer(SportEventListSerializer):
 
     def get_channels(self, obj) -> list[dict]:
         resolved = self._get_resolved(obj)
+        dt_field = serializers.DateTimeField()
         items: list[dict] = []
-        for channel, match_source in resolved:
-            serialized = ChannelSerializer(channel).data
-            serialized['match_source'] = match_source
-            items.append(serialized)
+        for item in resolved:
+            items.append(
+                {
+                    'id': item.id,
+                    'name': item.name,
+                    'tvg_id': '',
+                    'stream_url': item.stream_url,
+                    'logo_url': item.logo_url,
+                    'category': item.category,
+                    'country': item.country,
+                    'language': item.language,
+                    'http_headers': item.http_headers,
+                    'is_online': item.is_online,
+                    'last_checked': (
+                        dt_field.to_representation(item.last_checked)
+                        if item.last_checked
+                        else None
+                    ),
+                    'report_count': item.report_count,
+                    'quality': item.quality,
+                    'match_source': item.match_source,
+                    'can_favorite': item.can_favorite,
+                    'can_report': item.can_report,
+                }
+            )
         return items
 
